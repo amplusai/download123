@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { TRANSCRIBE_LANGUAGES } from "@/lib/languages";
 
 type Status =
   | { state: "idle" }
@@ -139,7 +140,9 @@ export default function Home() {
   const splitFileInputRef = useRef<HTMLInputElement>(null);
 
   const [transcribeFile, setTranscribeFile] = useState<File | null>(null);
+  const [transcribeLanguage, setTranscribeLanguage] = useState("auto");
   const [transcribeResult, setTranscribeResult] = useState("");
+  const [transcribeResultLanguage, setTranscribeResultLanguage] = useState("");
   const [transcribeStatus, setTranscribeStatus] = useState<Status>({ state: "idle" });
   const transcribeFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -339,6 +342,7 @@ export default function Home() {
     try {
       const formData = new FormData();
       formData.append("file", transcribeFile);
+      formData.append("language", transcribeLanguage);
 
       const res = await fetch("/api/transcribe", {
         method: "POST",
@@ -352,7 +356,8 @@ export default function Home() {
         return;
       }
 
-      setTranscribeResult(data.text ?? "");
+      setTranscribeResult(data?.text ?? "");
+      setTranscribeResultLanguage(data?.language ?? "");
       setTranscribeStatus({ state: "idle" });
     } catch {
       setTranscribeStatus({ state: "error", message: "서버와 통신할 수 없습니다." });
@@ -735,6 +740,29 @@ export default function Home() {
               </label>
             </div>
 
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="transcribeLanguage"
+                className="text-xs font-medium text-zinc-600 dark:text-zinc-400"
+              >
+                가사 언어
+              </label>
+              <select
+                id="transcribeLanguage"
+                value={transcribeLanguage}
+                onChange={(e) => setTranscribeLanguage(e.target.value)}
+                disabled={isTranscribing}
+                className={inputClass}
+              >
+                <option value="auto">자동 감지</option>
+                {Object.entries(TRANSCRIBE_LANGUAGES).map(([code, name]) => (
+                  <option key={code} value={code}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <button
               type="button"
               onClick={handleTranscribeClick}
@@ -757,7 +785,12 @@ export default function Home() {
 
           {transcribeResult && (
             <div className="mt-4 rounded-xl bg-cyan-50 px-4 py-3 text-sm text-cyan-800 ring-1 ring-cyan-100 dark:bg-cyan-950/40 dark:text-cyan-300 dark:ring-cyan-900">
-              {transcribeResult}
+              {TRANSCRIBE_LANGUAGES[transcribeResultLanguage] && (
+                <p className="mb-2 text-xs font-medium opacity-70">
+                  인식 언어: {TRANSCRIBE_LANGUAGES[transcribeResultLanguage]}
+                </p>
+              )}
+              <p className="whitespace-pre-line">{transcribeResult}</p>
             </div>
           )}
 

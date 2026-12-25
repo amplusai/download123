@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import { tmpdir } from "os";
 import path from "path";
 import ffmpegPath from "ffmpeg-static";
+import { TRANSCRIBE_LANGUAGES } from "./languages";
 
 const WINDOW_SECONDS = 8;
 const TITLE_MAX_CHARS = 30;
@@ -12,6 +13,14 @@ const SCAN_OFFSETS_SEC = [0, 8, 16, 24, 32, 45, 60];
 // Cap full-lyrics scanning to a reasonable ceiling (a typical song length)
 // so a multi-hour file can't turn into an unbounded number of windows.
 const MAX_FULL_SCAN_SECONDS = 8 * 60;
+// Points in the track (as a fraction of its length) sampled to detect the language.
+const LANGUAGE_PROBE_POSITIONS = [0.25, 0.5, 0.75];
+const LANGUAGE_PROBE_SECONDS = 30;
+// whisper-base is noticeably better than tiny on non-English singing, but too
+// slow for the 60s serverless limit, so stay on tiny there.
+const MODEL =
+  process.env.WHISPER_MODEL ||
+  (process.env.VERCEL ? "Xenova/whisper-tiny" : "Xenova/whisper-base");
 
 function getAudioDuration(inputPath: string): Promise<number> {
   return new Promise((resolve) => {
@@ -35,7 +44,11 @@ function getAudioDuration(inputPath: string): Promise<number> {
   });
 }
 
-function extractPcmWindow(inputPath: string, offsetSeconds: number): Promise<Float32Array> {
+function extractPcmWindow(
+  inputPath: string,
+  offsetSeconds: number,
+  windowSeconds = WINDOW_SECONDS
+): Promise<Float32Array> {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath as string, [
       "-ss",
@@ -43,7 +56,7 @@ function extractPcmWindow(inputPath: string, offsetSeconds: number): Promise<Flo
       "-i",
       inputPath,
       "-t",
-      String(WINDOW_SECONDS),
+      String(windowSeconds),
       "-ar",
       "16000",
       "-ac",
@@ -68,10 +81,15 @@ function extractPcmWindow(inputPath: string, offsetSeconds: number): Promise<Flo
   });
 }
 
-type Transcriber = (
-  audio: Float32Array,
-  options?: Record<string, unknown>
-) => Promise<{ text: string }>;
+type Transcriber = {
+  (audio: Float32Array, options?: Record<string, unknown>): Promise<{ text: string }>;
+  processor: (audio: Float32Array) => Promise<{ input_features: unknown }>;
+  model: {
+    (inputs: Record<string, unknown>): Promise<{ logits: { data: Float32Array } }>;
+    generation_config: { lang_to_id: Record<string, number>; decoder_start_token_id?: number };
+  };
+  tokenizer: { model: { vocab: string[] } };
+};
 
 // Lazily loaded and cached across warm invocations of the same serverless instance.
 let transcriberPromise: Promise<Transcriber> | null = null;
@@ -82,11 +100,61 @@ async function getTranscriber(): Promise<Transcriber> {
       const { pipeline, env } = await import("@xenova/transformers");
       env.allowLocalModels = false;
       env.cacheDir = path.join(tmpdir(), "transformers-cache");
-      const transcriber = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny");
+      const transcriber = await pipeline("automatic-speech-recognition", MODEL);
       return transcriber as unknown as Transcriber;
     })();
   }
   return transcriberPromise;
+}
+
+/**
+ * Detects the sung language. transformers.js v2 has no language detection and
+ * falls back to English, so run Whisper's own detection step by hand: feed only
+ * the start token and compare the scores of the language tokens.
+ */
+async function detectLanguage(
+  transcriber: Transcriber,
+  inputPath: string,
+  duration: number
+): Promise<string> {
+  const { Tensor } = await import("@xenova/transformers");
+  const config = transcriber.model.generation_config;
+  const languages = Object.keys(TRANSCRIBE_LANGUAGES);
+  const totals = languages.map(() => 0);
+
+  const offsets = duration > 0 ? LANGUAGE_PROBE_POSITIONS.map((p) => p * duration) : [0, 30, 60];
+  for (const offset of offsets) {
+    try {
+      const pcm = await extractPcmWindow(inputPath, offset, LANGUAGE_PROBE_SECONDS);
+      if (pcm.length === 0) continue;
+      const { input_features } = await transcriber.processor(pcm);
+      const startToken = BigInt(config.decoder_start_token_id ?? 50258);
+      const { logits } = await transcriber.model({
+        input_features,
+        decoder_input_ids: new Tensor("int64", BigInt64Array.of(startToken), [1, 1]),
+      });
+      const scores = languages.map((l) => logits.data[config.lang_to_id[`<|${l}|>`]]);
+      const max = Math.max(...scores);
+      const exps = scores.map((s) => Math.exp(s - max));
+      const sum = exps.reduce((a, b) => a + b, 0);
+      exps.forEach((e, i) => (totals[i] += e / sum));
+    } catch (err) {
+      console.error(`detectLanguage: probe at ${offset}s failed:`, err);
+    }
+  }
+
+  const best = Math.max(...totals);
+  return best > 0 ? languages[totals.indexOf(best)] : "en";
+}
+
+let bracketTokens: number[][] | null = null;
+
+// Tokens for brackets and notes, which Whisper uses for captions like "[Music]".
+function getBracketTokens(transcriber: Transcriber): number[][] {
+  bracketTokens ??= transcriber.tokenizer.model.vocab.flatMap((token, id) =>
+    /[[\]()♪]/.test(token) ? [[id]] : []
+  );
+  return bracketTokens;
 }
 
 function cleanTranscript(text: string): string {
@@ -96,6 +164,8 @@ function cleanTranscript(text: string): string {
     // "[Music]" for instrumental sections; strip those out so an
     // instrumental window can't masquerade as recognized vocals.
     .replace(/[([][^)\]]*[)\]]/g, "")
+    // Stock phrase Whisper makes up over Korean instrumentals.
+    .replace(/구독과 좋아요[^.!?\n]*[.!?]?/g, "")
     .trim()
     .replace(/\s+/g, " ")
     .replace(/[\\/:*?"<>|]/g, "");
@@ -104,19 +174,20 @@ function cleanTranscript(text: string): string {
 async function transcribeWindow(
   transcriber: Transcriber,
   inputPath: string,
-  offsetSeconds: number
+  offsetSeconds: number,
+  language: string,
+  options: Record<string, unknown> = {}
 ): Promise<string | null> {
   const pcm = await extractPcmWindow(inputPath, offsetSeconds);
   if (pcm.length === 0) return null; // seeked past the end of the file
 
   const result = await transcriber(pcm, {
-    chunk_length_s: WINDOW_SECONDS,
-    // whisper-tiny's language auto-detection frequently misfires on
-    // sung/musical audio and silently returns an empty transcript, so
-    // force English rather than auto-detect. Non-English lyrics will
-    // be transcribed poorly, but that beats no output at all.
-    language: "english",
+    language,
     task: "transcribe",
+    // Whisper tends to loop on the same phrase over music.
+    no_repeat_ngram_size: 5,
+    max_new_tokens: 64,
+    ...options,
   });
 
   return cleanTranscript(result.text ?? "");
@@ -139,9 +210,15 @@ export async function guessTitleFromAudio(inputPath: string): Promise<string> {
     return "";
   }
 
+  const language = await detectLanguage(
+    transcriber,
+    inputPath,
+    await getAudioDuration(inputPath)
+  );
+
   for (const offset of SCAN_OFFSETS_SEC) {
     try {
-      const text = await transcribeWindow(transcriber, inputPath, offset);
+      const text = await transcribeWindow(transcriber, inputPath, offset, language);
       if (text === null) break; // seeked past the end of the file
       if (text) return text.slice(0, TITLE_MAX_CHARS);
     } catch (err) {
@@ -156,31 +233,39 @@ export async function guessTitleFromAudio(inputPath: string): Promise<string> {
  * Best-effort: transcribes the whole track (capped at MAX_FULL_SCAN_SECONDS)
  * in consecutive windows and stitches the recognized text together, so the
  * full lyrics come back instead of just whatever the first vocal window
- * caught. Instrumental-only windows are skipped. Returns "" if no window
- * produced usable text.
+ * caught. The language is detected from the track unless one is given.
+ * Returns empty text if no window produced usable text.
  */
-export async function transcribeVocalsText(inputPath: string): Promise<string> {
+export async function transcribeVocalsText(
+  inputPath: string,
+  requestedLanguage?: string
+): Promise<{ text: string; language: string }> {
   let transcriber: Transcriber;
   try {
     transcriber = await getTranscriber();
   } catch (err) {
     console.error("transcribeVocalsText: failed to load model:", err);
-    return "";
+    return { text: "", language: requestedLanguage ?? "" };
   }
 
   const duration = await getAudioDuration(inputPath);
   const scanLimit = duration > 0 ? Math.min(duration, MAX_FULL_SCAN_SECONDS) : MAX_FULL_SCAN_SECONDS;
+  const language = requestedLanguage ?? (await detectLanguage(transcriber, inputPath, duration));
+  // Whisper often wraps sung lines in brackets, which cleanTranscript would
+  // then drop as captions, so forbid them when we want every lyric.
+  const options = { bad_words_ids: getBracketTokens(transcriber) };
 
   const lines: string[] = [];
   for (let offset = 0; offset < scanLimit; offset += WINDOW_SECONDS) {
     try {
-      const text = await transcribeWindow(transcriber, inputPath, offset);
+      const text = await transcribeWindow(transcriber, inputPath, offset, language, options);
       if (text === null) break; // seeked past the end of the file
-      if (text) lines.push(text);
+      // Instrumental windows come out as a stray single character.
+      if (text.length > 1) lines.push(text);
     } catch (err) {
       console.error(`transcribeVocalsText: window at ${offset}s failed:`, err);
     }
   }
 
-  return lines.join(" ");
+  return { text: lines.join("\n"), language };
 }
