@@ -362,12 +362,12 @@ export default function Home() {
 
       setTranscribeResult(data?.text ?? "");
       setTranscribeResultLanguage(data?.language ?? "");
-      if (data?.savedPath) {
-        setLyricsSaveStatus({ state: "success", message: `저장됨: ${data.savedPath}` });
+      if (data?.savedPaths) {
+        setLyricsSaveStatus({ state: "success", message: `저장됨:\n${data.savedPaths.join("\n")}` });
       } else if (data?.saveError) {
         setLyricsSaveStatus({
           state: "error",
-          message: `가사 파일을 저장하지 못했습니다: ${data.saveError}`,
+          message: `파일을 저장하지 못했습니다: ${data.saveError}`,
         });
       }
       setTranscribeStatus({ state: "idle" });
@@ -807,7 +807,7 @@ export default function Home() {
           )}
 
           {lyricsSaveStatus.state !== "idle" && (
-            <div className="mt-4 break-all">
+            <div className="mt-4 whitespace-pre-line break-all">
               <StatusBanner status={lyricsSaveStatus} />
             </div>
           )}

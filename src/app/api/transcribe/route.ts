@@ -45,7 +45,7 @@ export async function POST(request: Request) {
     if (process.env.VERCEL) return NextResponse.json(result);
 
     try {
-      return NextResponse.json({ ...result, savedPath: await saveLyrics(result.text) });
+      return NextResponse.json({ ...result, savedPaths: await saveLyrics(result.text, inputPath) });
     } catch (err) {
       // Still return the lyrics: they took minutes to transcribe.
       console.error("saveLyrics failed:", err);
