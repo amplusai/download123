@@ -145,6 +145,7 @@ export default function Home() {
   const [transcribeLanguage, setTranscribeLanguage] = useState("auto");
   const [transcribeResult, setTranscribeResult] = useState("");
   const [transcribeResultLanguage, setTranscribeResultLanguage] = useState("");
+  const [lyricsSaveStatus, setLyricsSaveStatus] = useState<Status>({ state: "idle" });
   const [transcribeStatus, setTranscribeStatus] = useState<Status>({ state: "idle" });
   const transcribeFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -341,6 +342,7 @@ export default function Home() {
 
     setTranscribeStatus({ state: "loading" });
     setTranscribeResult("");
+    setLyricsSaveStatus({ state: "idle" });
     try {
       const formData = new FormData();
       formData.append("file", transcribeFile);
@@ -360,6 +362,14 @@ export default function Home() {
 
       setTranscribeResult(data?.text ?? "");
       setTranscribeResultLanguage(data?.language ?? "");
+      if (data?.savedPath) {
+        setLyricsSaveStatus({ state: "success", message: `저장됨: ${data.savedPath}` });
+      } else if (data?.saveError) {
+        setLyricsSaveStatus({
+          state: "error",
+          message: `가사 파일을 저장하지 못했습니다: ${data.saveError}`,
+        });
+      }
       setTranscribeStatus({ state: "idle" });
     } catch {
       setTranscribeStatus({ state: "error", message: "서버와 통신할 수 없습니다." });
@@ -793,6 +803,12 @@ export default function Home() {
                 </p>
               )}
               <p className="whitespace-pre-line">{transcribeResult}</p>
+            </div>
+          )}
+
+          {lyricsSaveStatus.state !== "idle" && (
+            <div className="mt-4 break-all">
+              <StatusBanner status={lyricsSaveStatus} />
             </div>
           )}
 

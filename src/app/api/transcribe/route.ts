@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import path from "path";
 import { TRANSCRIBE_LANGUAGES } from "@/lib/languages";
+import { saveLyrics } from "@/lib/save-lyrics";
 import { transcribeVocalsText } from "@/lib/transcribe";
 
 export const runtime = "nodejs";
@@ -40,7 +41,17 @@ export async function POST(request: Request) {
       );
     }
 
-    return NextResponse.json(result);
+    // The folder is on the user's own PC, so there is nowhere to save on Vercel.
+    if (process.env.VERCEL) return NextResponse.json(result);
+
+    try {
+      return NextResponse.json({ ...result, savedPath: await saveLyrics(result.text) });
+    } catch (err) {
+      // Still return the lyrics: they took minutes to transcribe.
+      console.error("saveLyrics failed:", err);
+      const saveError = err instanceof Error ? err.message : "알 수 없는 오류";
+      return NextResponse.json({ ...result, saveError });
+    }
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "변환 중 오류가 발생했습니다.";
