@@ -73,6 +73,8 @@ function parseTimeToSeconds(input: string): number | null {
 
 function filenameFromContentDisposition(header: string | null): string | null {
   if (!header) return null;
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (encoded) return decodeURIComponent(encoded[1]);
   const match = /filename="?([^";]+)"?/i.exec(header);
   return match ? match[1] : null;
 }

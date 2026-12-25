@@ -1,5 +1,5 @@
 import { spawn } from "child_process";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 import path from "path";
 import ffmpegPath from "ffmpeg-static";
 import { TRANSCRIBE_LANGUAGES } from "./languages";
@@ -16,11 +16,20 @@ const MAX_FULL_SCAN_SECONDS = 8 * 60;
 // Points in the track (as a fraction of its length) sampled to detect the language.
 const LANGUAGE_PROBE_POSITIONS = [0.25, 0.5, 0.75];
 const LANGUAGE_PROBE_SECONDS = 30;
-// whisper-base is noticeably better than tiny on non-English singing, but too
-// slow for the 60s serverless limit, so stay on tiny there.
-const MODEL =
-  process.env.WHISPER_MODEL ||
-  (process.env.VERCEL ? "Xenova/whisper-tiny" : "Xenova/whisper-base");
+// Only the large model gets sung lyrics (Korean especially) mostly right, but
+// it is too big and slow for serverless, so Vercel transcribes with tiny.
+// Everywhere, tiny is enough to detect the language.
+//
+// The two environments also use different libraries: large-v3-turbo needs
+// @huggingface/transformers, whose onnxruntime is too big to deploy. Never load
+// both in one process, since each brings its own version of the same DLL.
+const IS_SERVERLESS = Boolean(process.env.VERCEL);
+const SMALL_MODEL = "Xenova/whisper-tiny";
+const LARGE_MODEL = "onnx-community/whisper-large-v3-turbo";
+const LARGE_WINDOW_SECONDS = 30; // Whisper's native window
+const LARGE_TITLE_OFFSETS_SEC = [0, 30, 60];
+// The large model holds about 2.5GB of memory, so release it when idle.
+const LARGE_IDLE_MS = 2 * 60 * 1000;
 
 function getAudioDuration(inputPath: string): Promise<number> {
   return new Promise((resolve) => {
@@ -91,24 +100,128 @@ type Transcriber = {
   tokenizer: { model: { vocab: string[] } };
 };
 
+type LargeTranscriber = {
+  (
+    audio: Float32Array,
+    options?: Record<string, unknown>
+  ): Promise<{ chunks?: { text: string; timestamp: [number, number | null] }[] }>;
+  dispose: () => Promise<unknown>;
+};
+
+async function loadLibrary() {
+  if (IS_SERVERLESS) {
+    const { pipeline, env, Tensor } = await import("@xenova/transformers");
+    env.allowLocalModels = false;
+    env.cacheDir = path.join(tmpdir(), "transformers-cache");
+    return { pipeline: pipeline as unknown as LoadPipeline, Tensor: Tensor as unknown as TensorClass };
+  }
+  const { pipeline, env, Tensor } = await import("@huggingface/transformers");
+  env.allowLocalModels = false;
+  // Outside the temp folder, so cleanups don't force a 700MB re-download.
+  env.cacheDir = path.join(homedir(), ".cache", "download123-models");
+  return { pipeline: pipeline as unknown as LoadPipeline, Tensor: Tensor as unknown as TensorClass };
+}
+
+type TensorClass = new (type: string, data: BigInt64Array, dims: number[]) => unknown;
+
+type LoadPipeline = (
+  task: string,
+  model: string,
+  options?: Record<string, unknown>
+) => Promise<unknown>;
+
+let largePromise: Promise<LargeTranscriber> | null = null;
+let largeUsers = 0;
+let largeIdleTimer: NodeJS.Timeout | undefined;
+
+async function withLargeTranscriber<T>(run: (t: LargeTranscriber) => Promise<T>): Promise<T> {
+  clearTimeout(largeIdleTimer);
+  largeUsers += 1;
+  try {
+    largePromise ??= loadLibrary().then(
+      ({ pipeline }) =>
+        pipeline("automatic-speech-recognition", LARGE_MODEL, {
+          dtype: "q4",
+          device: "cpu",
+        }) as Promise<LargeTranscriber>
+    );
+    let transcriber: LargeTranscriber;
+    try {
+      transcriber = await largePromise;
+    } catch (err) {
+      largePromise = null; // let the next request retry a failed download
+      throw err;
+    }
+    return await run(transcriber);
+  } finally {
+    largeUsers -= 1;
+    if (largeUsers === 0) {
+      clearTimeout(largeIdleTimer);
+      largeIdleTimer = setTimeout(() => {
+        const idle = largePromise;
+        largePromise = null;
+        idle?.then((t) => t.dispose()).catch(() => {});
+      }, LARGE_IDLE_MS);
+      largeIdleTimer.unref();
+    }
+  }
+}
+
+/**
+ * Transcribes one window with the large model. Whisper often leaves out a line
+ * that the end of the window cuts off, so `next` resumes right after the last
+ * complete line rather than a full window later. Returns null past the end of
+ * the file.
+ */
+async function transcribeLargeWindow(
+  transcriber: LargeTranscriber,
+  inputPath: string,
+  offset: number,
+  limit: number,
+  language: string
+): Promise<{ lines: string[]; next: number } | null> {
+  const pcm = await extractPcmWindow(inputPath, offset, LARGE_WINDOW_SECONDS);
+  if (pcm.length < 16000 / 2) return null;
+
+  const { chunks = [] } = await transcriber(pcm, {
+    language,
+    task: "transcribe",
+    return_timestamps: true,
+    max_new_tokens: 224,
+  });
+
+  let next = offset + LARGE_WINDOW_SECONDS;
+  const last = chunks.at(-1);
+  if (last && next < limit) {
+    const [start, end] = last.timestamp;
+    if (end === null || end >= LARGE_WINDOW_SECONDS - 0.5) {
+      if (start >= LARGE_WINDOW_SECONDS / 2) {
+        chunks.pop();
+        next = offset + start;
+      }
+    } else if (end >= LARGE_WINDOW_SECONDS / 2) {
+      next = offset + end;
+    }
+  }
+  return { lines: chunks.map((c) => cleanTranscript(c.text)).filter((l) => l.length > 1), next };
+}
+
 // Lazily loaded and cached across warm invocations of the same serverless instance.
 let transcriberPromise: Promise<Transcriber> | null = null;
 
 async function getTranscriber(): Promise<Transcriber> {
   if (!transcriberPromise) {
     transcriberPromise = (async () => {
-      const { pipeline, env } = await import("@xenova/transformers");
-      env.allowLocalModels = false;
-      env.cacheDir = path.join(tmpdir(), "transformers-cache");
-      const transcriber = await pipeline("automatic-speech-recognition", MODEL);
-      return transcriber as unknown as Transcriber;
+      const { pipeline } = await loadLibrary();
+      const options = IS_SERVERLESS ? undefined : { dtype: "q8", device: "cpu" };
+      return (await pipeline("automatic-speech-recognition", SMALL_MODEL, options)) as Transcriber;
     })();
   }
   return transcriberPromise;
 }
 
 /**
- * Detects the sung language. transformers.js v2 has no language detection and
+ * Detects the sung language. transformers.js has no language detection and
  * falls back to English, so run Whisper's own detection step by hand: feed only
  * the start token and compare the scores of the language tokens.
  */
@@ -117,7 +230,7 @@ async function detectLanguage(
   inputPath: string,
   duration: number
 ): Promise<string> {
-  const { Tensor } = await import("@xenova/transformers");
+  const { Tensor } = await loadLibrary();
   const config = transcriber.model.generation_config;
   const languages = Object.keys(TRANSCRIBE_LANGUAGES);
   const totals = languages.map(() => 0);
@@ -216,6 +329,22 @@ export async function guessTitleFromAudio(inputPath: string): Promise<string> {
     await getAudioDuration(inputPath)
   );
 
+  if (!IS_SERVERLESS) {
+    try {
+      return await withLargeTranscriber(async (large) => {
+        for (const offset of LARGE_TITLE_OFFSETS_SEC) {
+          const result = await transcribeLargeWindow(large, inputPath, offset, 0, language);
+          if (!result) break;
+          if (result.lines.length > 0) return result.lines.join(" ").slice(0, TITLE_MAX_CHARS);
+        }
+        return "";
+      });
+    } catch (err) {
+      console.error("guessTitleFromAudio: large model failed:", err);
+      return "";
+    }
+  }
+
   for (const offset of SCAN_OFFSETS_SEC) {
     try {
       const text = await transcribeWindow(transcriber, inputPath, offset, language);
@@ -251,6 +380,21 @@ export async function transcribeVocalsText(
   const duration = await getAudioDuration(inputPath);
   const scanLimit = duration > 0 ? Math.min(duration, MAX_FULL_SCAN_SECONDS) : MAX_FULL_SCAN_SECONDS;
   const language = requestedLanguage ?? (await detectLanguage(transcriber, inputPath, duration));
+
+  if (!IS_SERVERLESS) {
+    const lines = await withLargeTranscriber(async (large) => {
+      const all: string[] = [];
+      for (let offset = 0; offset < scanLimit; ) {
+        const result = await transcribeLargeWindow(large, inputPath, offset, scanLimit, language);
+        if (!result) break;
+        all.push(...result.lines);
+        offset = result.next;
+      }
+      return all;
+    });
+    return { text: lines.join("\n"), language };
+  }
+
   // Whisper often wraps sung lines in brackets, which cleanTranscript would
   // then drop as captions, so forbid them when we want every lyric.
   const options = { bad_words_ids: getBracketTokens(transcriber) };

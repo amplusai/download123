@@ -61,7 +61,7 @@ export async function POST(request: Request) {
     return new NextResponse(outBuffer, {
       headers: {
         "Content-Type": "audio/mpeg",
-        "Content-Disposition": `attachment; filename="${downloadName}"`,
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
         "Content-Length": String(outBuffer.length),
       },
     });
