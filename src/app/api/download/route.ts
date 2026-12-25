@@ -16,6 +16,38 @@ const CONTENT_TYPES: Record<string, string> = {
   mkv: "video/x-matroska",
 };
 
+const KNOWN_ERRORS: [RegExp, string][] = [
+  [/private video/i, "비공개 영상입니다."],
+  [/confirm your age|age.restricted/i, "연령 제한 영상이라 로그인 없이 받을 수 없습니다."],
+  [/not a bot/i, "유튜브가 봇으로 의심해 차단했습니다. 잠시 후 다시 시도하세요."],
+  [/members.only|join this channel/i, "채널 멤버십 전용 영상입니다."],
+  [/country|geo.?restrict/i, "이 지역에서는 볼 수 없는 영상입니다."],
+  [/video (is )?(unavailable|not available)|has been removed/i, "삭제되었거나 볼 수 없는 영상입니다."],
+  [/HTTP Error 429/i, "요청이 너무 많아 차단되었습니다. 잠시 후 다시 시도하세요."],
+  [
+    /HTTP Error 403|Requested format is not available/i,
+    "유튜브가 다운로드를 거부했습니다. npm run update-ytdlp로 yt-dlp를 업데이트해 보세요.",
+  ],
+  [/Unsupported URL/i, "지원하지 않는 URL입니다."],
+  [/getaddrinfo|Failed to resolve|timed out/i, "네트워크 연결에 실패했습니다."],
+];
+
+function describeError(err: unknown): string {
+  const fallback = "다운로드 중 오류가 발생했습니다.";
+  if (!(err instanceof Error)) return fallback;
+  // The error message from yt-dlp-exec includes the whole command line, so
+  // prefer the "ERROR:" line yt-dlp itself printed.
+  const stderr = (err as Error & { stderr?: string }).stderr ?? "";
+  const detail = stderr
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("ERROR:"))
+    .pop()
+    ?.replace(/^ERROR:\s*/, "");
+  if (!detail) return err.message.split("\n")[0] || fallback;
+  const known = KNOWN_ERRORS.find(([pattern]) => pattern.test(detail));
+  return known ? `${known[1]} (${detail})` : detail;
+}
+
 export async function POST(request: Request) {
   let body: { url?: string; audioOnly?: boolean };
   try {
@@ -51,7 +83,8 @@ export async function POST(request: Request) {
       noWarnings: true,
       restrictFilenames: true,
       ffmpegLocation: ffmpegPath as string,
-      extractorArgs: "youtube:player_client=android",
+      // YouTube needs a JS runtime for its challenges; reuse the Node running this server.
+      jsRuntimes: `node:${process.execPath}`,
       ...(audioOnly
         ? { extractAudio: true, audioFormat: "mp3", format: "bestaudio/best" }
         : { format: "bestvideo+bestaudio/best" }),
@@ -78,9 +111,8 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "다운로드 중 오류가 발생했습니다.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("download failed:", err);
+    return NextResponse.json({ error: describeError(err) }, { status: 500 });
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

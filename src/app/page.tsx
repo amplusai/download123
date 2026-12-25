@@ -21,7 +21,7 @@ type Status =
   | { state: "idle" }
   | { state: "loading" }
   | { state: "success"; message: string }
-  | { state: "error"; message: string };
+  | { state: "error"; message: string; details?: { url: string; reason: string }[] };
 
 const inputClass =
   "w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 text-sm text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-2 focus:ring-zinc-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-50 dark:placeholder:text-zinc-500 dark:focus:border-zinc-500 dark:focus:ring-zinc-700";
@@ -39,7 +39,19 @@ function StatusBanner({ status }: { status: Status }) {
     return (
       <div className="flex items-start gap-2 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700 ring-1 ring-red-100 dark:bg-red-950/50 dark:text-red-400 dark:ring-red-900">
         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-        <span>{status.message}</span>
+        <div className="min-w-0 flex-1">
+          <span>{status.message}</span>
+          {status.details && (
+            <ul className="mt-2 space-y-2 text-xs">
+              {status.details.map(({ url, reason }, i) => (
+                <li key={i}>
+                  <p className="break-all opacity-70">{url}</p>
+                  <p className="break-words">{reason}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
     );
   }
@@ -155,7 +167,7 @@ export default function Home() {
 
     setDownloadStatus({ state: "loading" });
     let successCount = 0;
-    const failed: string[] = [];
+    const failed: { url: string; reason: string }[] = [];
 
     for (const trimmedUrl of filledUrls) {
       try {
@@ -166,14 +178,18 @@ export default function Home() {
         });
 
         if (!res.ok) {
-          failed.push(trimmedUrl);
+          const data = await res.json().catch(() => null);
+          failed.push({
+            url: trimmedUrl,
+            reason: data?.error ?? `서버 오류 (HTTP ${res.status})`,
+          });
           continue;
         }
 
         await triggerBrowserDownload(res, audioOnly ? "download.mp3" : "download.mp4");
         successCount += 1;
       } catch {
-        failed.push(trimmedUrl);
+        failed.push({ url: trimmedUrl, reason: "서버에 연결할 수 없습니다." });
       }
     }
 
@@ -184,7 +200,7 @@ export default function Home() {
       setUrls(Array(URL_INPUT_COUNT).fill(""));
     } else {
       const message = `${successCount}개 성공, ${failed.length}개 실패했습니다.`;
-      setDownloadStatus({ state: "error", message });
+      setDownloadStatus({ state: "error", message, details: failed });
       setToast({ type: "error", message });
     }
   };
